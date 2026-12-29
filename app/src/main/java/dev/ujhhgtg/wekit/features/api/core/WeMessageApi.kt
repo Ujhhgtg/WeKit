@@ -46,6 +46,7 @@ import dev.ujhhgtg.wekit.utils.WeLogger
 import dev.ujhhgtg.wekit.utils.collections.emptyHashSet
 import dev.ujhhgtg.wekit.utils.fs.KnownPaths
 import dev.ujhhgtg.wekit.utils.fs.asPath
+import dev.ujhhgtg.wekit.utils.fs.copyFrom
 import dev.ujhhgtg.wekit.utils.fs.moveReplacing
 import dev.ujhhgtg.wekit.utils.reflection.BString
 import dev.ujhhgtg.wekit.utils.reflection.int
@@ -55,6 +56,7 @@ import dev.ujhhgtg.wekit.utils.serialization.XmlUtils.extractXmlAttr
 import dev.ujhhgtg.wekit.utils.serialization.XmlUtils.extractXmlTag
 import dev.ujhhgtg.wekit.utils.strings.isGroupChatWxId
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -2401,7 +2403,7 @@ object WeMessageApi : ApiFeature() {
         return listOfNotNull(row.bigImgPath, row.hevcPath, row.midImgPath)
             .filter { it.isNotEmpty() && !it.startsWith("SERVERID://") }
             .firstNotNullOfOrNull { name ->
-                resolveImageFile(name)?.takeIf { it.isRegularFile() && it.fileSize() > 0 }
+                resolveImageFile(name)?.takeIf(::isReadableNonEmptyFile)
             }
     }
 
@@ -2552,7 +2554,7 @@ object WeMessageApi : ApiFeature() {
 
     private fun decodeAndSave(file: Path): String? {
         return try {
-            val bytes = file.readBytes()
+            val bytes = readMessageFileBytes(file)
             // 大图可能是 WXGF 编码, 尝试解码; 解码失败则视为普通图片直接使用原字节
             val decoded =
                 MMWXGFJNI.wxam2PicBuf(
@@ -2759,13 +2761,13 @@ object WeMessageApi : ApiFeature() {
      */
     fun saveVoiceByEncPath(encPath: String): String? {
         return try {
-            val silkOriginalPath = getVoiceFullPath(encPath).asPath
-            val silkPath = KnownPaths.downloads / silkOriginalPath.name
-            val pcmPath = KnownPaths.downloads / (silkOriginalPath.nameWithoutExtension + ".pcm")
-            val mp3Path = KnownPaths.downloads / (silkOriginalPath.nameWithoutExtension + ".mp3")
+            val silkOriginalPath = getVoiceFullPath(encPath)
+            val silkOriginalFile = silkOriginalPath.asPath
+            val silkPath = KnownPaths.downloads / silkOriginalFile.name
+            val pcmPath = KnownPaths.downloads / (silkOriginalFile.nameWithoutExtension + ".pcm")
+            val mp3Path = KnownPaths.downloads / (silkOriginalFile.nameWithoutExtension + ".mp3")
 
-            silkPath.deleteIfExists()
-            silkOriginalPath.copyTo(silkPath, overwrite = true)
+            copyMessageFileToLocal(silkOriginalPath, silkPath)
             AudioUtils.silkToPcm(silkPath.absolutePathString(), pcmPath.absolutePathString())
             AudioUtils.pcmToMp3(pcmPath.absolutePathString(), mp3Path.absolutePathString())
             pcmPath.deleteIfExists()
@@ -2915,10 +2917,8 @@ object WeMessageApi : ApiFeature() {
                         WeLogger.e(TAG, "downloadFile: failed to cache file")
                         return null
                     }
-            val srcPath = cachedPath.asPath
-            val destPath = KnownPaths.downloads / srcPath.name
-            destPath.deleteIfExists()
-            srcPath.copyTo(destPath, overwrite = true)
+            val destPath = KnownPaths.downloads / cachedPath.asPath.name
+            copyMessageFileToLocal(cachedPath, destPath)
             WeLogger.i(TAG, "downloaded file: $destPath")
             destPath.absolutePathString()
         } catch (e: Exception) {
@@ -2954,5 +2954,54 @@ object WeMessageApi : ApiFeature() {
                 .self
         if (quoteMethod.parameterCount == 1) quoteMethod.invoke(chatFooter, msgInfoInstance)
         else quoteMethod.invoke(chatFooter, msgInfoInstance, null)
+    }
+}
+
+internal fun isReadableNonEmptyFile(
+    path: Path,
+    vfsExists: (String) -> Boolean = WeVfsApi::exists,
+    vfsFileSize: (String) -> Long = WeVfsApi::fileSize,
+): Boolean {
+    if (path.isRegularFile() && path.fileSize() > 0L) return true
+    val rawPath = path.absolutePathString()
+    return runCatching { vfsExists(rawPath) && vfsFileSize(rawPath) > 0L }.getOrDefault(false)
+}
+
+internal fun readMessageFileBytes(
+    path: Path,
+    vfsReadBytes: (String) -> ByteArray = WeVfsApi::readBytes,
+): ByteArray {
+    val rawPath = path.absolutePathString()
+    val vfsResult = runCatching { vfsReadBytes(rawPath) }
+    if (vfsResult.isSuccess) return vfsResult.getOrThrow()
+    if (path.isRegularFile()) return path.readBytes()
+    throw vfsResult.exceptionOrNull()!!
+}
+
+internal fun copyMessageFileToLocal(
+    sourcePath: String,
+    destination: Path,
+    vfsInputStream: (String) -> InputStream = WeVfsApi::inputStream,
+): Path {
+    val inputResult = runCatching { vfsInputStream(sourcePath) }
+    val input = inputResult.getOrElse { error ->
+        val fallback = runCatching { sourcePath.asPath }.getOrNull()
+        if (fallback != null && fallback.isRegularFile()) {
+            fallback.inputStream()
+        } else {
+            throw error
+        }
+    }
+
+    val parentDir = destination.toAbsolutePath().parent
+    parentDir?.createDirectories()
+    var temporary: Path? = createTempFile(parentDir, ".${destination.name}.", ".tmp")
+    return try {
+        input.use { stream -> temporary!!.copyFrom(stream) }
+        temporary!!.moveReplacing(destination)
+        temporary = null
+        destination
+    } finally {
+        temporary?.deleteIfExists()
     }
 }
