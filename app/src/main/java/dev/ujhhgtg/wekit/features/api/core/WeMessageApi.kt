@@ -63,6 +63,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.FileTime
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.io.path.Path
 import kotlin.io.path.absolutePathString
@@ -95,6 +97,8 @@ object WeMessageApi : ApiFeature() {
     override val descriptionRes = R.string.feature_we_message_api_description
 
     private const val NOTIFICATION_THUMBNAIL_MIN_EDGE_DP = 180
+    private val notificationStickerCoordinator =
+        NotificationStickerCoordinator<NotificationMediaFile>()
 
     // -------------------------------------------------------------------------------------
     // 基础消息类
@@ -2658,25 +2662,21 @@ object WeMessageApi : ApiFeature() {
         destination: Path,
         deadlineElapsedRealtime: Long,
         wait: Boolean,
-    ): NotificationMediaFile? {
-        decodeStickerToFile(md5, destination, logFailure = false)?.let {
-            return NotificationMediaFile(it, detectImageMime(it)!!)
-        }
-        if (!wait) return null
-
-        startStickerLoad(md5)
-        do {
-            if (SystemClock.elapsedRealtime() >= deadlineElapsedRealtime) {
+    ): NotificationMediaFile? =
+        notificationStickerCoordinator.materialize(
+            md5 = md5,
+            deadlineElapsedRealtime = deadlineElapsedRealtime,
+            wait = wait,
+            tryDecode = {
+                decodeStickerToFile(md5, destination, logFailure = false)?.let {
+                    NotificationMediaFile(it, detectImageMime(it)!!)
+                }
+            },
+            startLoad = { startStickerLoad(md5) },
+            onDeadlineExceeded = {
                 WeLogger.w(TAG, "notification sticker was not ready before deadline: $md5")
-                return null
-            }
-            decodeStickerToFile(md5, destination, logFailure = false)?.let {
-                if (SystemClock.elapsedRealtime() >= deadlineElapsedRealtime) return null
-                return NotificationMediaFile(it, detectImageMime(it)!!)
-            }
-            sleepForPoll(deadlineElapsedRealtime, 50L)
-        } while (true)
-    }
+            },
+        )
 
     private fun startStickerLoad(md5: String) {
         val loadMethod = methodLoadEmojiFile.method
@@ -2954,5 +2954,140 @@ object WeMessageApi : ApiFeature() {
                 .self
         if (quoteMethod.parameterCount == 1) quoteMethod.invoke(chatFooter, msgInfoInstance)
         else quoteMethod.invoke(chatFooter, msgInfoInstance, null)
+    }
+}
+
+/**
+ * Coordinates notification sticker materialization per sticker MD5 so concurrent notifications
+ * share a single in-flight load and recently timed-out stickers cool down briefly instead of
+ * repeatedly blocking worker threads and flooding logs.
+ */
+internal class NotificationStickerCoordinator<T : Any>(
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
+    private val sleep: (Long) -> Unit = Thread::sleep,
+    private val pollIntervalMillis: Long = 50L,
+    private val failureCooldownMillis: Long = 30_000L,
+    private val maxCooldownEntries: Int = 256,
+) {
+    private class InFlightLoad<T : Any> {
+        val completed = CountDownLatch(1)
+        @Volatile var result: T? = null
+    }
+
+    private val stateLock = Any()
+    private val inFlight = HashMap<String, InFlightLoad<T>>()
+    private val failedUntil = HashMap<String, Long>()
+
+    fun materialize(
+        md5: String,
+        deadlineElapsedRealtime: Long,
+        wait: Boolean,
+        tryDecode: () -> T?,
+        startLoad: () -> Unit,
+        onDeadlineExceeded: () -> Unit = {},
+    ): T? {
+        // Fast path always checks local storage first, even during a cooldown window.
+        tryDecode()?.let { decoded ->
+            synchronized(stateLock) { failedUntil.remove(md5) }
+            return decoded
+        }
+        if (!wait) return null
+
+        val now = clock()
+        if (now >= deadlineElapsedRealtime) return null
+
+        var existingLoad: InFlightLoad<T>? = null
+        var createdLoad: InFlightLoad<T>? = null
+        synchronized(stateLock) {
+            existingLoad = inFlight[md5]
+            if (existingLoad == null) {
+                val cooldownUntil = failedUntil[md5]
+                if (cooldownUntil != null) {
+                    if (now < cooldownUntil) return null
+                    failedUntil.remove(md5)
+                }
+                createdLoad = InFlightLoad<T>().also { inFlight[md5] = it }
+            }
+        }
+
+        val sharedLoad = existingLoad
+        if (sharedLoad != null) {
+            val remaining = deadlineElapsedRealtime - clock()
+            if (remaining <= 0L) return null
+            val finished =
+                try {
+                    sharedLoad.completed.await(remaining, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            if (!finished) return null
+            val sharedResult = sharedLoad.result ?: return null
+            if (clock() >= deadlineElapsedRealtime) return null
+            return tryDecode() ?: sharedResult
+        }
+
+        val leader = createdLoad!!
+        var outcome: T? = null
+        var exceededDeadline = false
+        try {
+            startLoad()
+            while (true) {
+                if (Thread.currentThread().isInterrupted) break
+                if (clock() >= deadlineElapsedRealtime) {
+                    exceededDeadline = true
+                    break
+                }
+                val decoded = tryDecode()
+                if (decoded != null) {
+                    if (clock() < deadlineElapsedRealtime) {
+                        outcome = decoded
+                    }
+                    break
+                }
+                val remaining = deadlineElapsedRealtime - clock()
+                if (remaining <= 0L) {
+                    exceededDeadline = true
+                    break
+                }
+                try {
+                    sleep(minOf(pollIntervalMillis, remaining))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        } finally {
+            val finishedAt = clock()
+            synchronized(stateLock) {
+                if (inFlight[md5] === leader) {
+                    inFlight.remove(md5)
+                }
+                if (outcome != null) {
+                    failedUntil.remove(md5)
+                } else if (exceededDeadline) {
+                    recordFailureCooldownLocked(md5, finishedAt)
+                }
+            }
+            leader.result = outcome
+            leader.completed.countDown()
+        }
+
+        if (exceededDeadline) {
+            onDeadlineExceeded()
+        }
+        return outcome
+    }
+
+    private fun recordFailureCooldownLocked(md5: String, now: Long) {
+        if (failureCooldownMillis <= 0L) return
+        failedUntil[md5] = now + failureCooldownMillis
+        if (failedUntil.size > maxCooldownEntries) {
+            failedUntil.entries.removeIf { it.value <= now }
+            if (failedUntil.size > maxCooldownEntries) {
+                val oldestKey = failedUntil.minByOrNull { it.value }?.key
+                if (oldestKey != null) failedUntil.remove(oldestKey)
+            }
+        }
     }
 }

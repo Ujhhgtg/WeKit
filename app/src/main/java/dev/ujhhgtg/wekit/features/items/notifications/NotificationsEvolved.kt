@@ -476,17 +476,32 @@ object NotificationsEvolved : ClickableFeature() {
         if (senderWxId.isEmpty()) return
 
         val now = System.currentTimeMillis()
+        val messageId = insertedMessageId.takeIf { it > 0L } ?: message.id
+        synchronized(stateLock) {
+            val existingQueue = pendingMessages[message.talker]
+            if (existingQueue != null) {
+                while (
+                    existingQueue.firstOrNull()?.let {
+                        now - it.capturedAt > PENDING_MESSAGE_TTL_MILLIS
+                    } == true
+                ) {
+                    existingQueue.removeFirst().mediaTask?.deferred?.cancel()
+                }
+                if (messageId != 0L && existingQueue.any { it.messageId == messageId }) return
+            }
+        }
         val pending =
             PendingMessage(
                 talker = message.talker,
                 senderWxId = senderWxId,
                 rawContent = message.content,
                 timestamp = normalizeTimestamp(message.createTime),
-                messageId = insertedMessageId.takeIf { it > 0L } ?: message.id,
+                messageId = messageId,
                 capturedAt = now,
                 mediaTask = createMediaTask(message),
             )
 
+        var duplicate = false
         synchronized(stateLock) {
             val queue = pendingMessages.getOrPut(pending.talker) { ArrayDeque() }
             while (
@@ -495,11 +510,17 @@ object NotificationsEvolved : ClickableFeature() {
             ) {
                 queue.removeFirst().mediaTask?.deferred?.cancel()
             }
-            if (pending.messageId != 0L && queue.any { it.messageId == pending.messageId }) return
-            queue.addLast(pending)
-            while (queue.size > MAX_PENDING_MESSAGES) {
-                queue.removeFirst().mediaTask?.deferred?.cancel()
+            if (pending.messageId != 0L && queue.any { it.messageId == pending.messageId }) {
+                duplicate = true
+            } else {
+                queue.addLast(pending)
+                while (queue.size > MAX_PENDING_MESSAGES) {
+                    queue.removeFirst().mediaTask?.deferred?.cancel()
+                }
             }
+        }
+        if (duplicate) {
+            pending.mediaTask?.deferred?.cancel()
         }
     }
 
