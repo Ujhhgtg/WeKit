@@ -1,6 +1,6 @@
 package dev.ujhhgtg.wekit.features.items.debug
 
-import com.tencent.mm.ui.LauncherUI
+import android.app.Activity
 import dev.ujhhgtg.wekit.R
 import dev.ujhhgtg.wekit.features.core.FeatureCategoryIds
 import dev.ujhhgtg.wekit.features.core.SwitchFeature
@@ -18,6 +18,7 @@ object NativeCrashInterceptor : SwitchFeature() {
     override val descriptionRes = R.string.feature_native_crash_interceptor_description
 
     private const val TAG = "NativeCrashInterceptor"
+    private var cancelPendingDialogWait: (() -> Unit)? = null
 
     override fun onEnable() {
         if (!NativeCrashHandler.install()) {
@@ -39,19 +40,22 @@ object NativeCrashInterceptor : SwitchFeature() {
                     TAG,
                     "pending native crash detected, will show dialog when Activity is ready",
                 )
-                showToast(localizedString(R.string.debug_native_crash_preparing_report))
-                CrashInterceptorUtils.startActivityPolling(TAG) {
-                    showPendingNativeCrashDialog()
-                }
+                cancelPendingDialogWait?.invoke()
+                cancelPendingDialogWait =
+                    CrashInterceptorUtils.waitForLauncherActivity(HostInfo.application, TAG) {
+                        activity ->
+                        cancelPendingDialogWait = null
+                        showToast(localizedString(R.string.debug_native_crash_preparing_report))
+                        showPendingNativeCrashDialog(activity)
+                    }
             }
         }
             .onFailure { WeLogger.e(TAG, "failed to check for pending crash", it) }
     }
 
-    private fun showPendingNativeCrashDialog() {
+    private fun showPendingNativeCrashDialog(activity: Activity) {
         runCatching {
-            val activity = LauncherUI.getInstance()
-            if (activity == null || activity.isFinishing || activity.isDestroyed) return
+            if (activity.isFinishing || activity.isDestroyed) return
             val crashLogFile = CrashLogsManager.pendingNativeCrashLogFile ?: return
             CrashInterceptorUtils.showPendingCrashDialog(
                 activity = activity,
@@ -119,6 +123,8 @@ object NativeCrashInterceptor : SwitchFeature() {
     }
 
     override fun onDisable() {
+        cancelPendingDialogWait?.invoke()
+        cancelPendingDialogWait = null
         NativeCrashHandler.uninstall()
     }
 }
