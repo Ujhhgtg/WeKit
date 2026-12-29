@@ -18,6 +18,7 @@ object CrashInterceptor : SwitchFeature() {
     override val descriptionRes = R.string.feature_crash_interceptor_description
 
     private const val TAG = "CrashInterceptor"
+    private var cancelPendingDialogWait: (() -> Unit)? = null
 
     override val defaultEnabled = true
 
@@ -38,10 +39,14 @@ object CrashInterceptor : SwitchFeature() {
                     TAG,
                     "pending Java crash detected, will show dialog when Activity is ready",
                 )
-                showToast(localizedString(R.string.debug_java_crash_preparing_report))
-                CrashInterceptorUtils.startActivityPolling(TAG) { activity ->
-                    showPendingJavaCrashDialog(activity)
-                }
+                cancelPendingDialogWait?.invoke()
+                cancelPendingDialogWait =
+                    CrashInterceptorUtils.waitForLauncherActivity(HostInfo.application, TAG) {
+                        activity ->
+                        cancelPendingDialogWait = null
+                        showToast(localizedString(R.string.debug_java_crash_preparing_report))
+                        showPendingJavaCrashDialog(activity)
+                    }
             }
         }
             .onFailure { WeLogger.e(TAG, "failed to check for pending crash", it) }
@@ -103,6 +108,8 @@ object CrashInterceptor : SwitchFeature() {
     }
 
     override fun onDisable() {
+        cancelPendingDialogWait?.invoke()
+        cancelPendingDialogWait = null
         JavaCrashHandler.uninstall()
     }
 }

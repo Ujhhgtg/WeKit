@@ -1,7 +1,9 @@
 package dev.ujhhgtg.wekit.features.items.debug
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -43,41 +45,67 @@ object CrashInterceptorUtils {
         }
 
     /**
-     * Polls until a live launcher Activity is available, then invokes [onReady]. Gives up after
-     * [maxRetries] * 500ms + initial [initialDelayMs].
+     * Waits until a live [LauncherUI] Activity is available, then invokes [onReady] once.
+     *
+     * Unlike a fixed retry loop, this uses [Application.ActivityLifecycleCallbacks] so a pending
+     * crash dialog is not abandoned when the host main process starts in the background without an
+     * Activity and the user opens WeChat later.
+     *
+     * @return a cancellation handle that unregisters callbacks and cancels any pending delivery.
      */
-    fun startActivityPolling(
+    fun waitForLauncherActivity(
+        application: Application,
         tag: String,
-        maxRetries: Int = 20,
         initialDelayMs: Long = 1000L,
         onReady: (Activity) -> Unit,
-    ) {
+    ): () -> Unit {
         val handler = Handler(Looper.getMainLooper())
-        var retryCount = 0
+        val waiter =
+            LauncherActivityWaiter<Activity>(
+                currentLauncher = { LauncherUI.getInstance() },
+                isAlive = { !it.isFinishing && !it.isDestroyed },
+                isTarget = { it is LauncherUI },
+                registerOnResumed = { listener ->
+                    val callbacks =
+                        object : Application.ActivityLifecycleCallbacks {
+                            override fun onActivityResumed(activity: Activity) {
+                                listener(activity)
+                            }
 
-        val runnable =
-            object : Runnable {
-                override fun run() {
-                    try {
-                        val activity = LauncherUI.getInstance()
-                        if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-                            WeLogger.i(tag, "activity is ready")
-                            onReady(activity)
-                            return
-                        }
-                        retryCount++
-                        if (retryCount < maxRetries) {
-                            handler.postDelayed(this, 500)
-                        } else {
-                            WeLogger.w(tag, "max retries reached, giving up on showing dialog")
-                        }
-                    } catch (e: Throwable) {
-                        WeLogger.e(tag, "error in activity polling", e)
-                    }
-                }
-            }
+                            override fun onActivityCreated(
+                                activity: Activity,
+                                savedInstanceState: Bundle?,
+                            ) {}
 
-        handler.postDelayed(runnable, initialDelayMs)
+                            override fun onActivityStarted(activity: Activity) {}
+
+                            override fun onActivityPaused(activity: Activity) {}
+
+                            override fun onActivityStopped(activity: Activity) {}
+
+                            override fun onActivitySaveInstanceState(
+                                activity: Activity,
+                                outState: Bundle,
+                            ) {}
+
+                            override fun onActivityDestroyed(activity: Activity) {}
+                        }
+                    application.registerActivityLifecycleCallbacks(callbacks)
+                    ({ application.unregisterActivityLifecycleCallbacks(callbacks) })
+                },
+                scheduleDelayed = { delayMs, runnable ->
+                    handler.postDelayed(runnable, delayMs)
+                    ({ handler.removeCallbacks(runnable) })
+                },
+                initialDelayMs = initialDelayMs,
+                onReady = { activity ->
+                    WeLogger.i(tag, "activity is ready")
+                    onReady(activity)
+                },
+                onError = { e -> WeLogger.e(tag, "error waiting for activity", e) },
+            )
+        waiter.start()
+        return waiter::cancel
     }
 
     /** Truncates [crashInfo] for display and appends an overflow notice if needed. */
@@ -179,5 +207,144 @@ object CrashInterceptorUtils {
                 )
             }
         }
+    }
+}
+
+internal class LauncherActivityWaiter<T : Any>(
+    private val currentLauncher: () -> T?,
+    private val isAlive: (T) -> Boolean,
+    private val isTarget: (T) -> Boolean,
+    private val registerOnResumed: ((T) -> Unit) -> () -> Unit,
+    private val scheduleDelayed: (Long, Runnable) -> () -> Unit,
+    private val initialDelayMs: Long = 1000L,
+    private val onReady: (T) -> Unit,
+    private val onError: (Throwable) -> Unit = {},
+) {
+    private val lock = Any()
+    private var finished = false
+    private var unregisterLifecycle: (() -> Unit)? = null
+    private var cancelScheduled: (() -> Unit)? = null
+
+    fun start() {
+        val existing =
+            runCatching(currentLauncher).getOrElse {
+                onError(it)
+                return
+            }
+        if (existing != null && isAlive(existing)) {
+            scheduleDelivery(existing)
+        } else {
+            waitForNextResume()
+        }
+    }
+
+    fun cancel() {
+        val unregister: (() -> Unit)?
+        val cancelPending: (() -> Unit)?
+        synchronized(lock) {
+            if (finished) return
+            finished = true
+            unregister = unregisterLifecycle
+            unregisterLifecycle = null
+            cancelPending = cancelScheduled
+            cancelScheduled = null
+        }
+        runCatching { cancelPending?.invoke() }
+        runCatching { unregister?.invoke() }
+    }
+
+    private fun waitForNextResume() {
+        synchronized(lock) {
+            if (finished || unregisterLifecycle != null) return
+        }
+        val unregister = runCatching {
+            registerOnResumed(::onActivityResumed)
+        }
+            .getOrElse {
+                onError(it)
+                return
+            }
+        val shouldUndo =
+            synchronized(lock) {
+                if (finished || unregisterLifecycle != null) {
+                    true
+                } else {
+                    unregisterLifecycle = unregister
+                    false
+                }
+            }
+        if (shouldUndo) {
+            runCatching { unregister() }
+            return
+        }
+
+        // Catch an activity that resumed in the window between the initial check and registration.
+        val current = runCatching(currentLauncher).getOrNull()
+        if (current != null && isAlive(current)) {
+            scheduleDelivery(current)
+        }
+    }
+
+    private fun onActivityResumed(activity: T) {
+        if (!isTarget(activity) || !isAlive(activity)) return
+        scheduleDelivery(activity)
+    }
+
+    private fun scheduleDelivery(candidate: T) {
+        val unregister: (() -> Unit)?
+        val previousScheduled: (() -> Unit)?
+        synchronized(lock) {
+            if (finished) return
+            unregister = unregisterLifecycle
+            unregisterLifecycle = null
+            previousScheduled = cancelScheduled
+            cancelScheduled = null
+        }
+        runCatching { unregister?.invoke() }
+        runCatching { previousScheduled?.invoke() }
+
+        val cancelHandle = runCatching {
+            scheduleDelayed(initialDelayMs, Runnable { deliverIfAlive(candidate) })
+        }
+            .getOrElse {
+                onError(it)
+                return
+            }
+
+        val shouldCancel =
+            synchronized(lock) {
+                if (finished) {
+                    true
+                } else {
+                    cancelScheduled = cancelHandle
+                    false
+                }
+            }
+        if (shouldCancel) {
+            runCatching { cancelHandle() }
+        }
+    }
+
+    private fun deliverIfAlive(candidate: T) {
+        synchronized(lock) {
+            if (finished) return
+            cancelScheduled = null
+        }
+        val alive = runCatching {
+            isAlive(candidate)
+        }
+            .getOrElse {
+                onError(it)
+                false
+            }
+        if (!alive) {
+            waitForNextResume()
+            return
+        }
+        synchronized(lock) {
+            if (finished) return
+            finished = true
+        }
+        runCatching { onReady(candidate) }.onFailure(onError)
     }
 }
